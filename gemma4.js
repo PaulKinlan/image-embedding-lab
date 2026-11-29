@@ -72,7 +72,7 @@ async function embedGemma4(canvas) {
 async function fetchWithProgress(url, onProgress) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const total = parseInt(resp.headers.get('content-length') || '112105664');
+  const total = parseInt(resp.headers.get('content-length') || '112105664', 10);
   const reader = resp.body.getReader();
   const chunks = [];
   let loaded = 0;
@@ -92,4 +92,6 @@ async function fetchWithProgress(url, onProgress) {
   return result.buffer;
 }
 
-window.__gemma4 = { loadGemma4, embedGemma4, isLoaded: () => !!gemma4Session };
+if (typeof window !== 'undefined') {
+  window.__gemma4 = { loadGemma4, embedGemma4, fetchWithProgress, isLoaded: () => !!gemma4Session };
+}

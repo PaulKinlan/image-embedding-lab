@@ -3,12 +3,17 @@
   "version": "1.0.0",
   "description": "Test whether image embeddings are invariant to transformations (rotation, crop, scale, flip). Runs CLIP, SigLIP, or DINOv2.",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "bin": {
     "embedding-lab": "cli.mjs"
   },
   "scripts": {
     "cli": "node cli.mjs",
-    "dev": "python3 -m http.server 8000"
+    "dev": "python3 -m http.server 8000",
+    "check": "for f in cli.mjs gemma4.js sw.js lib/*.mjs scripts/*.mjs tests/*.test.mjs; do node --check \"$f\" || exit 1; done",
+    "test": "node scripts/test-fit-to-square.mjs && node scripts/test-vector-viz.mjs && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.0.0",

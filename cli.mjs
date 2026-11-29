@@ -16,8 +16,8 @@
  *   node cli.mjs test-images/*.jpg --model dinov2 --json > results-dinov2.json
  */
 
-import { env, pipeline, RawImage } from "@huggingface/transformers";
-import { createCanvas, loadImage } from "canvas";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   cosineSim,
   makeTiles,
@@ -30,7 +30,7 @@ import {
   VARIANTS,
 } from "./lib/experiment.mjs";
 
-const MODELS = {
+export const MODELS = {
   clip: "Xenova/clip-vit-base-patch32",
   siglip: "Xenova/siglip-base-patch16-224",
   dinov2: "Xenova/dinov2-small",
@@ -39,27 +39,37 @@ const MODELS = {
   "clip-l": "Xenova/clip-vit-large-patch14-336",
 };
 
-function parseArgs(argv) {
-  const args = { files: [], model: "clip", json: false, verbose: false, limit: Infinity, tiles: 1 };
-  for (let i = 2; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--model" || a === "-m") args.model = argv[++i];
-    else if (a === "--json") args.json = true;
-    else if (a === "--limit") args.limit = Number(argv[++i]);
-    else if (a === "--tiles") args.tiles = Math.max(1, Number(argv[++i]) || 1);
-    else if (a === "--verbose" || a === "-v") args.verbose = true;
-    else if (a === "--help" || a === "-h") {
-      console.log(`Usage: node cli.mjs <images...> [options]
+export const USAGE = `Usage: node cli.mjs <images...> [options]
 
 Options:
-  -m, --model <name>   clip | siglip | dinov2 (default: clip)
+  -m, --model <name>   ${Object.keys(MODELS).join(" | ")} (default: clip)
   --limit <n>          Only process the first n images (quick runs)
   --tiles <n>          AnyRes tiling: split each image into n×n crops, embed + mean-pool (default 1)
   --json               Output results as JSON
   -v, --verbose        Model download progress
-  -h, --help           Show this help`);
-      process.exit(0);
-    } else args.files.push(a);
+  -h, --help           Show this help`;
+
+export function parseArgs(argv) {
+  const args = { files: [], model: "clip", json: false, verbose: false, help: false, limit: Infinity, tiles: 1 };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--model" || a === "-m") {
+      if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
+      args.model = argv[++i];
+    } else if (a === "--json") args.json = true;
+    else if (a === "--limit") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --limit");
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n < 1) throw new Error(`Invalid --limit value: "${argv[i]}"`);
+      args.limit = Math.floor(n);
+    } else if (a === "--tiles") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --tiles");
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n < 1) throw new Error(`Invalid --tiles value: "${argv[i]}"`);
+      args.tiles = Math.floor(n);
+    } else if (a === "--verbose" || a === "-v") args.verbose = true;
+    else if (a === "--help" || a === "-h") args.help = true;
+    else args.files.push(a);
   }
   return args;
 }
@@ -70,7 +80,7 @@ Options:
  *  - grid>1 → tile the render into grid×grid crops (each a full TILE-px view), embed each, and
  *    mean-pool the tile embeddings. Tiling multiplies the resolution the encoder actually sees.
  */
-async function embedImage(extractor, img, params, quality, grid) {
+async function embedImage(extractor, img, params, quality, grid, { createCanvas, loadImage, RawImage }) {
   const renderSize = grid * TILE;
   const canvas = createCanvas(renderSize, renderSize);
   renderTransform(canvas.getContext("2d"), img, params, renderSize);
@@ -91,29 +101,49 @@ async function embedImage(extractor, img, params, quality, grid) {
   return embs.length === 1 ? embs[0] : meanPoolVectors(embs);
 }
 
-function bar(pct, width = 18) {
+export function bar(pct, width = 18) {
   const f = Math.max(0, Math.min(width, Math.round((pct / 100) * width)));
   return "█".repeat(f) + "░".repeat(width - f);
 }
-function color(pct) {
+export function color(pct) {
   return pct >= 90 ? "\x1b[32m" : pct >= 70 ? "\x1b[33m" : "\x1b[31m";
 }
-const pctOf = (x) => (x == null ? "—" : String(Math.round(x * 100)));
+export const pctOf = (x) => (x == null ? "—" : String(Math.round(x * 100)));
 
-async function main() {
-  const args = parseArgs(process.argv);
+export function pairFloor(embs) {
+  const sims = [];
+  for (let i = 0; i < embs.length; i++) {
+    for (let j = i + 1; j < embs.length; j++) sims.push(cosineSim(embs[i], embs[j]));
+  }
+  const s = meanStd(sims);
+  sims.sort((a, b) => a - b);
+  return { ...s, p95: sims.length ? sims[Math.floor(sims.length * 0.95)] : null };
+}
+
+export async function main(argv = process.argv) {
+  const args = parseArgs(argv);
+  if (args.help) {
+    console.log(USAGE);
+    return;
+  }
   if (!args.files.length) {
     console.error("Error: no image files. Use --help.");
     process.exit(1);
   }
   const modelId = MODELS[args.model];
   if (!modelId) {
-    console.error(`Error: unknown model "${args.model}". Choose: clip, siglip, dinov2.`);
+    console.error(`Error: unknown model "${args.model}". Choose: ${Object.keys(MODELS).join(", ")}.`);
     process.exit(1);
   }
   const files = args.files.slice(0, args.limit);
   const grid = args.tiles;
   const label = args.model.toUpperCase();
+
+  const [{ env, pipeline, RawImage }, { createCanvas, loadImage }] = await Promise.all([
+    import("@huggingface/transformers"),
+    import("canvas"),
+  ]);
+  const runtime = { createCanvas, loadImage, RawImage };
 
   env.allowLocalModels = false;
   process.stderr.write(`Loading ${label} (${modelId})…\n`);
@@ -138,7 +168,7 @@ async function main() {
 
     const orig = {};
     for (const v of VARIANTS) {
-      orig[v.key] = await embedImage(extractor, img, {}, v.quality, grid);
+      orig[v.key] = await embedImage(extractor, img, {}, v.quality, grid, runtime);
       origEmbs[v.key].push(orig[v.key]);
     }
 
@@ -146,7 +176,7 @@ async function main() {
     for (const t of TRANSFORMS) {
       const row = { name: t.name };
       for (const v of VARIANTS) {
-        row[v.key] = cosineSim(orig[v.key], await embedImage(extractor, img, t.p, v.quality, grid));
+        row[v.key] = cosineSim(orig[v.key], await embedImage(extractor, img, t.p, v.quality, grid, runtime));
       }
       results.push(row);
     }
@@ -154,15 +184,6 @@ async function main() {
   }
 
   // Random-different-image baseline floor, per variant.
-  const pairFloor = (embs) => {
-    const sims = [];
-    for (let i = 0; i < embs.length; i++) {
-      for (let j = i + 1; j < embs.length; j++) sims.push(cosineSim(embs[i], embs[j]));
-    }
-    const s = meanStd(sims);
-    sims.sort((a, b) => a - b);
-    return { ...s, p95: sims.length ? sims[Math.floor(sims.length * 0.95)] : null };
-  };
   const baseline = {};
   for (const v of VARIANTS) baseline[v.key] = pairFloor(origEmbs[v.key]);
 
@@ -216,7 +237,13 @@ async function main() {
   console.log(`  (Similarities near the floor mean "as different as an unrelated image".)`);
 }
 
-main().catch((e) => {
-  console.error("Error:", e.stack || e.message);
-  process.exit(1);
-});
+const isMain = Boolean(
+  process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]),
+);
+
+if (isMain) {
+  main().catch((e) => {
+    console.error("Error:", e.stack || e.message);
+    process.exit(1);
+  });
+}
